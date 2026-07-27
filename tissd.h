@@ -21,7 +21,8 @@
  *  LEDs:    time=B7  freeze=B8
  *  Buttons: a(freeze)=D10  b(spare/reverse)=D1
  *  Audio:   inL/inR, outL/outR (fixed codec pins, nothing to set up)
- *  Spare:   GATE_OUT_2 (pin B6) is not on the panel — free for internal use.
+ *  Spare:   GATE_OUT_2 (pin B6) not connected.
+ *  Spare:   CV_OUT_1, CV_OUT_2 (pins C0, C10)  not connected.
  *
  *  MINIMAL FIRMWARE EXAMPLE
  *  ------------------------
@@ -189,8 +190,13 @@ struct Tissd
 
     // --- panel readings -------------------------------------------------
 
+    /** Raw knob reading — NO clamp, NO scale. On bipolar inputs (TIME, FBK)
+     *  this goes below 0 / above what a 3.3V pot can reach, which is exactly
+     *  what you want for hardware testing and calibration. */
+    float KnobRaw(Param p) { return hw.GetAdcValue(kKnobAdc[p]); }
+
     /** Knob position only, 0..1 */
-    float Knob(Param p) { return Clamp01(hw.GetAdcValue(kKnobAdc[p]) * kKnobScale[p]); }
+    float Knob(Param p) { return Clamp01(KnobRaw(p) * kKnobScale[p]); }
 
     /** CV jack only, -1..1 (bipolar) */
     float Cv(Param p) { return hw.GetAdcValue(kCvAdc[p]); }
