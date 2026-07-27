@@ -2,14 +2,15 @@
  *
  *  Tests that every knob reaches 0% and 100% of its travel,
  *  and that both panel LEDs respond to software PWM (breathing).
+ *  Audio passes through (in → out) while testing.
  *
  *  Workflow:
  *    1. Power on — both LEDs off, waiting for Button A.
  *    2. Press Button A — testing begins with knob 0 (MIX).
  *    3. Turn the current knob:
- *         0%   → left LED on  (B7)
- *         50%  → both LEDs on
- *         100% → right LED on (B8)
+ *         0%   → left LED blinks  (B7)
+ *         50%  → both LEDs blink
+ *         100% → right LED blinks (B8)
  *    4. Press Button B — PWM breathing test (both LEDs fade up/down),
  *       then advance to the next knob.  After the last knob, return
  *       to idle.
@@ -34,9 +35,33 @@ enum State
 {
     IDLE,
     TESTING,
-    PWM_TEST,
 };
 
+/* Button edges detected in the audio callback, consumed in the main loop.
+ *  Switch::RisingEdge() is only valid immediately after Debounce(), so
+ *  we latch the event here and clear it after the main loop sees it. */
+volatile bool btn_a_edge = false;
+volatile bool btn_b_edge = false;
+
+// --- audio callback --------------------------------------------------------
+
+void AudioCallback(AudioHandle::InputBuffer  in,
+                   AudioHandle::OutputBuffer out,
+                   size_t                    size)
+{
+    panel.ProcessControls();
+
+    if(panel.button_a.RisingEdge())
+        btn_a_edge = true;
+    if(panel.button_b.RisingEdge())
+        btn_b_edge = true;
+
+    for(size_t i = 0; i < size; i++)
+    {
+        out[0][i] = in[0][i];
+        out[1][i] = in[1][i];
+    }
+}
 
 // --- software PWM for LED breathing ----------------------------------------
 
@@ -58,7 +83,7 @@ static inline bool PwmStep(float brightness)
 // --- LED helpers -----------------------------------------------------------
 
 /** Blink LEDs when knob is at exactly 0%, 50%, or 100%.
- *  Each target has a ±0.05 window.  Outside all windows → LEDs off.
+ *  Each target has a ±0.01 window.  Outside all windows → LEDs off.
  *  Blink rate: ~4 Hz (125 ms per half-cycle). */
 static void ShowKnobOnLeds(float val)
 {
@@ -116,24 +141,24 @@ static void BreatheLeds(uint32_t duration_ms)
 int main(void)
 {
     panel.Init();
+    panel.StartAudio(AudioCallback);
 
     State state      = IDLE;
     int   param_idx  = 0;
 
     while(1)
     {
-        panel.ProcessControls();
-
         switch(state)
         {
             // ----- waiting for user to start the test ----------------------
             case IDLE:
                 panel.SetLedTime(false);
                 panel.SetLedFreeze(false);
-                if(panel.button_a.RisingEdge())
+                if(btn_a_edge)
                 {
-                    param_idx = 0;
-                    state     = TESTING;
+                    btn_a_edge = false;
+                    param_idx  = 0;
+                    state      = TESTING;
                 }
                 break;
 
@@ -143,8 +168,10 @@ int main(void)
                 float val = panel.Knob((Param)param_idx);
                 ShowKnobOnLeds(val);
 
-                if(panel.button_b.RisingEdge())
+                if(btn_b_edge)
                 {
+                    btn_b_edge = false;
+
                     // LED breathing test before moving on
                     BreatheLeds(2000);
 
@@ -154,9 +181,6 @@ int main(void)
                 }
             }
             break;
-
-            // ----- (unused — BreatheLeds blocks) ---------------------------
-            case PWM_TEST: state = IDLE; break;
         }
     }
 }
