@@ -79,8 +79,13 @@ class TapeEngine
     {
         target_delay_samps_ = fclamp(s, 480.f, (float)kTapeMaxSamps - 64.f);
     }
-    /** feedback knob 0..1 (mapped to the gen 1.333 'intensity' internally) */
-    void SetFeedback(float fb) { target_fb_gain_ = fclamp(fb, 0.f, 1.f) * 1.333f; }
+    /** feedback knob 0..1. Pow 1.5 taper: the first ~60% is fine-grained
+     *  musical repeats, runaway self-oscillation lives at the top ~10%
+     *  (ceiling 1.2; gen ran a flat 1.333 which ran away way too early) */
+    void SetFeedback(float fb)
+    {
+        target_fb_gain_ = powf(fclamp(fb, 0.f, 1.f), 1.5f) * 1.2f;
+    }
     /** loop LP cutoff in Hz (already including any freqatten scaling) */
     void SetCutoff(float hz) { target_cutoff_ = fclamp(hz, 60.f, 19000.f); }
     void SetFreeze(bool f) { freeze_ = f; }
@@ -104,13 +109,15 @@ class TapeEngine
         float es     = follow - env_;
         env_ += (follow > env_) ? es * kEnvAttack : es * kEnvRelease;
         float agc    = env_ * 0.72f + 0.80f;         /* 0.80 .. 1.52 */
-        float compen = fminf(1.0f / agc, 1.12f);
+        float compen = fminf(1.0f / agc, 1.0f); /* trim only, never boost */
 
         /* freeze: mute input, lock loop gain near unity, and crossfade the
-         * AGC drive out so the loop passes through untouched (fix #1) */
+         * AGC drive AND the drive constant out so the loop passes through
+         * untouched and can't creep loud (fix #1) */
         float frz       = freeze_amt_;
         float loop_gain = fb_gain_ * (1.f - frz) + 0.9995f * frz;
         float in_gain   = 1.f - frz;
+        float drive     = kDrive * (1.f - frz) + frz;
         agc             = agc * (1.f - frz) + frz;
         compen          = compen * (1.f - frz) + frz;
 
@@ -136,6 +143,7 @@ class TapeEngine
                               loop_gain,
                               agc,
                               compen,
+                              drive,
                               delay_samps_ + modL);
         wetR = ProcessChannel(ch_[1],
                               line_[1],
@@ -143,6 +151,7 @@ class TapeEngine
                               loop_gain,
                               agc,
                               compen,
+                              drive,
                               delay_samps_ + modR);
     }
 
@@ -183,13 +192,15 @@ class TapeEngine
                          float           loop_gain,
                          float           agc,
                          float           compen,
+                         float           drive,
                          float           dtime)
     {
         /* RECORD (gen: saturation stage) — input + feedback through tnhLam.
-         * The 1.3 is gen's prefeedamp heritage; the saturator bounds the
-         * loop even at 1.333 feedback, so self-oscillation can't blow up. */
+         * Net small-signal record gain is ~0.9 (agc*drive*compen at rest),
+         * so repeats never come back hotter than they went in; the saturator
+         * bounds the loop even above-unity feedback, so runaway is musical. */
         float wd  = in + c.fb * loop_gain;
-        float sat = tnhLam(wd * agc * 1.3f) * compen;
+        float sat = tnhLam(wd * agc * drive) * compen;
         line.Write(sat);
 
         /* PLAY HEAD 1 (gen: 'real' Tape Head 1, always on, always forward) */
@@ -259,6 +270,9 @@ class TapeEngine
     float env_ = 0.f;
     static constexpr float kEnvAttack  = 1.f / 480.f;  /* ~10ms  @48k */
     static constexpr float kEnvRelease = 1.f / 9600.f; /* ~200ms @48k */
+
+    /* record drive into the saturator (was 1.3 — ran the whole loop hot) */
+    static constexpr float kDrive = 1.15f;
 
     /* wow & flutter */
     float wow_ph_ = 0.f, flutter_ = 0.f;

@@ -156,8 +156,11 @@ class SpaceReverb : public PostEffect
                      - dL1_.Read(dL1len * 0.075f) - dL2_.Read(dL2len * 0.719f)
                      - dL2_.Read(dL2len * 0.0325f);
 
-        outL = tnhLam(sumL * 0.6f);
-        outR = tnhLam(sumR * 0.6f);
+        /* x2.0 into the soft bounder: the decorrelated tap sum is dense but
+         * low-RMS — this puts the wet tail level on par with the delay.
+         * (was x0.6, which sat the reverb way under the dry signal) */
+        outL = tnhLam(sumL * 2.0f);
+        outR = tnhLam(sumR * 2.0f);
     }
 
   private:
