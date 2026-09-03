@@ -7,7 +7,7 @@ instead of processing it.
 
 | mode | STATE led (right) | engine | status |
 |------|-------------------|--------|--------|
-| 1 | **off** | **DRONE** — additive stack + Buchla wavefolder + noise | implemented |
+| 1 | **off** | **DRONE** — additive stack + Buchla wavefolder + noise FM | implemented |
 | 2 | **on** | **ACID** — Open303 TB-303 model | implemented |
 | 3 | **blinking** | **PERC** — FM percussion, kick → hat off one voice | implemented |
 
@@ -40,21 +40,28 @@ over. (A knob already sitting on the stored value takes over immediately.)
 
 Additive, not subtractive: there is no filter anywhere in the path. It starts at
 a pure sine and *adds* harmonics — a 16-partial stack shaped by three controls,
-then a Buchla-style triangle wavefolder with a symmetry offset for the
-harmonics an additive stack can't reach. Three copies of the stack drift
-against each other for the beating.
+then a Buchla-style triangle wavefolder with a symmetry offset for the harmonics
+an additive stack can't reach. Three copies of the stack drift against each
+other for the beating.
+
+**It always sounds.** V/OCT alone is enough; the gate jack is ignored in this
+mode, and nothing but a mode switch can silence it.
 
 | knob | base layer | hold A (shift) |
 |------|-----------|----------------|
 | MIX (top) | **OCTAVE** −3…+2, detented | **FINE TUNE** ±1 semitone |
 | TIME (mid L) | **PARTIALS** 1…16 | **EVEN/ODD** all ↔ odd only |
-| FBK (mid R) | **NOISE** level | **NOISE COLOUR** brown → pink → white |
+| FBK (mid R) | **NOISE** — FM depth, to ±9 semitones | **NOISE COLOUR** brown → pink → white |
 | VERB (bot L) | **FOLD** — wavefolder timbre | **SYMMETRY** — fold offset |
 | SIZE (bot M) | **DRIFT** — detune + motion | **DRIFT RATE** 0.02…0.5 Hz |
 | LPF (bot R) | **TILT** — dark ↔ bright | **WIDTH** mono ↔ wide |
 
-It **drones with nothing patched but V/OCT**. Patch a gate and it starts
-following it, ~300 ms in and ~800 ms out.
+**Noise is a modulator here, not a layer.** It pushes the frequency of the whole
+stack around rather than sitting on top as hiss, so the tone itself goes grainy
+and unstable. That makes NOISE COLOUR a character control instead of a tone
+control: brown is a slow drunken wobble, pink burbles, white is fizz and grain.
+Only a small, curved amount of noise is heard directly, for air. The knob is
+tapered (`kFmCurve`) so the bottom of its travel stays gentle.
 
 Basic shapes, since the stack can make all of them: **sine** = PARTIALS at
 minimum. **Saw** = TILT to slope 1 (around 11 o'clock), PARTIALS up, EVEN/ODD
@@ -211,6 +218,10 @@ firmware changes. Worth doing before mode 2 lands.
 - The drone's wavefolder is a hard triangle fold, so heavy FOLD on a bright,
   many-partial stack can alias. It's tame at the low fundamentals this mode is
   built for; if it bites, `kFoldMax` is the knob.
+- Drone gain staging is set so the worst case — three voices in phase, bright
+  stack, brightness makeup applied — stays under 1.0 into the folder, which is
+  what keeps FOLD at zero genuinely clean. If you raise `kBrightLift` or
+  `kAmpSum`, drop `kVoiceGain` to match or FOLD stops having a clean end.
 - Sweeping **AMP DECAY** while a note is ringing moves the envelope's phase
   boundaries and may click. It's a shift-layer control, so this is rare.
 - Boot is slower than usual: the two wavetable mip-maps are FFT-rendered at
