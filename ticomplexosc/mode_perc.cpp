@@ -133,7 +133,7 @@ class PercVoice : public Voice
             out[K_SIZE] = 0.8f;  /* level */
             out[K_LPF]  = 0.3f;  /* tone, dark */
         }
-        else
+        else if(layer == LAYER_SHIFT)
         {
             out[K_MIX]  = UnmapExp(0.04f, kPitchDecMin, kPitchDecMax);
             out[K_TIME] = 0.5f; /* pitch amount — 2 octaves */
@@ -141,6 +141,12 @@ class PercVoice : public Voice
             out[K_VERB] = 0.5f; /* pink */
             out[K_SIZE] = 0.f;  /* phaser off */
             out[K_LPF]  = 0.3f; /* phaser rate */
+        }
+        else
+        {
+            /* hold-right layer: unassigned in this mode */
+            for(int i = 0; i < kNumKnobs; i++)
+                out[i] = 0.5f;
         }
     }
 

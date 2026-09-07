@@ -10,42 +10,44 @@
  *  silence it but the mode switch.
  *
  *  SIGNAL PATH
- *    coloured noise -> frequency of the stack        (NOISE = noise FM depth)
  *    3 x HarmonicOscillator<16>, slowly detuned against each other
  *      -> panned by WIDTH, summed
- *      -> triangle wavefolder (gain = FOLD, offset = SYMMETRY, which the
- *         drift LFO also pushes around, in opposite directions per side)
- *      -> DC block
- *      + a little of the same noise, direct, for air
+ *      -> smooth (sine) wavefolder, offset by SYMMETRY, which the drift LFO
+ *         also pushes around in opposite directions per side
+ *      -> MANGLE: bitcrush and sample-hold
+ *      -> DAMP -> DC block -> LEVEL -> envelope
  *
- *  NOISE IS NOT A LAYER, IT'S A MODULATOR. Adding hiss on top of a drone just
- *  makes it hissy; pushing noise into the oscillator's frequency makes the
- *  tone itself unstable and grainy, and it's the more interesting of the two
- *  by a distance. NOISE COLOUR then stops being a tone control and becomes a
- *  character control: brown is a slow drunken wobble, pink burbles, white is
- *  fizz and grain. Only a small, curved amount of the noise is heard directly.
- *
- *  The partial stack is shaped by three controls that between them cover most
+ *  The partial stack is shaped by four controls that between them cover most
  *  static waveforms: TILT is the spectral slope (slope 1 ~ saw, 2 ~ triangle),
- *  PARTIALS is a soft limit on how far up the series goes, and EVEN/ODD mutes
- *  the even harmonics for the hollow square/clarinet end.
+ *  PARTIALS is a soft limit on how far up the series goes, EVEN/ODD mutes the
+ *  even harmonics for the hollow square/clarinet end, and BASE PARTIAL moves
+ *  where the series starts — above 1 the fundamental is gone and what is left
+ *  is a shifted cluster, hollow and bell-ish.
+ *
+ *  MANGLE replaces what used to be a noise layer. Bitcrush quantises the wave
+ *  and sample-hold freezes it for a few samples at a time; MANGLE CHARACTER
+ *  slides between the two, one end pure aliasing, the other pure quantisation.
+ *  It sits after the folder so the fold stays smooth and the mangle is the
+ *  last thing to happen, with DAMP on hand to take the top off.
  *
  *  PANEL — MODE 1
  *  --------------
- *  knobs (base layer)            knobs (hold button A = shift layer)
- *    MIX   OCTAVE  -3..+2         MIX   FINE TUNE   +-1 semitone
- *    TIME  PARTIALS 1..16         TIME  EVEN/ODD    all .. odd only
- *    FBK   NOISE   fm depth       FBK   NOISE COLOUR brown..pink..white
- *    VERB  FOLD    timbre         VERB  SYMMETRY    fold offset
- *    SIZE  DRIFT   detune+motion  SIZE  DRIFT RATE  0.02 .. 0.5 Hz
- *    LPF   TILT    dark..bright   LPF   WIDTH       mono .. wide
+ *  base layer          hold LEFT (A)          hold RIGHT (B)
+ *    MIX   OCTAVE -3..+2  FINE TUNE +-1 st       GLIDE      0..4 s
+ *    TIME  PARTIALS 1..16 EVEN/ODD               ATTACK     1ms..4 s
+ *    FBK   MANGLE         MANGLE CHAR            DECAY      1ms..8 s
+ *    VERB  FOLD           SYMMETRY               DAMP
+ *    SIZE  DRIFT          DRIFT RATE             BASE PARTIAL 1..8
+ *    LPF   TILT           WIDTH                  LEVEL
  *
- *  jacks: time cv = V/OCT, every other cv jack sums into its knob. clk_in is
- *  ignored here.
+ *  jacks: time cv = V/OCT, every other cv jack sums into its knob.
+ *  clk_in drives the envelope: attack while high, hold for as long as you hold
+ *  the gate, decay when it falls. With NO cable patched it stays a drone — the
+ *  jack has to be seen low once and then high before the envelope takes over,
+ *  so neither a floating input nor the manual button tap can latch it.
  */
 
 #include "ti_voice.h"
-#include "ti_noise.h"
 #include "daisysp.h"
 #include <new>
 #include <math.h>
@@ -64,21 +66,50 @@ static const float kDriftMax    = 30.f; /* cents, slow wander at DRIFT max */
 static const float kRateLo      = 0.02f; /* Hz */
 static const float kRateHi      = 0.5f;
 static const float kSymMotion   = 0.35f; /* how hard the drift LFO pushes SYMMETRY */
-static const float kFoldMax     = 12.f;  /* wavefolder gain at FOLD max */
+static const float kFoldMax     = 8.f;  /* wavefolder gain at FOLD max */
 static const float kSlopeDark   = 4.0f;  /* TILT: exponent on 1/k */
 static const float kSlopeBright = 0.0f;  /* 0 = every partial equal = buzz */
 static const float kBrightLift  = 0.9f;  /* bright stacks are peakier but quieter
                                           * in RMS — lift them or TILT feels flat */
 static const float kAmpSum      = 0.9f;  /* HarmonicOscillator wants sum < 1 */
-static const float kFmCentsMax  = 900.f; /* noise FM depth at NOISE max */
-static const float kFmCurve     = 2.5f;  /* knob taper — gentle at the bottom */
-static const float kNoiseBleed  = 0.16f; /* how much noise is heard directly */
+static const int   kDsMax       = 48;   /* MANGLE: longest sample-hold */
+static const float kBitsMin     = 2.f;  /* MANGLE: fewest bits */
+static const float kBitsMax     = 16.f;
+static const float kDampLo      = 800.f;   /* DAMP fully up */
+static const float kDampHi      = 18000.f; /* DAMP off */
+static const float kAtkMin      = 0.001f;  /* seconds */
+static const float kAtkMax      = 4.f;
+static const float kDecMin      = 0.001f;
+static const float kDecMax      = 8.f;
+static const float kGlideMax    = 4.f;
+static const int   kMaxFirstHarm = 8;
 static const float kVoiceGain   = 0.29f; /* keeps the worst case (3 voices in
                                           * phase, bright, lifted) under 1.0 so
                                           * FOLD at zero is genuinely clean */
-static const float kOutLevel    = 0.8f;
 static const int   kDriftDiv    = 64; /* samples between drift LFO updates */
-static const int   kFmDiv       = 8;  /* samples between noise FM updates */
+static const int   kPitchDiv    = 8;  /* samples between pitch/glide updates */
+
+/** Smooth (sine) wavefolder. daisysp's Wavefolder is a TRIANGLE fold: its
+ *  turnarounds are hard corners, which spray high harmonics and made the fold
+ *  sound like clipping rather than folding, unpredictably so as the drift
+ *  moved the level across a fold boundary. sin() turns around smoothly, so the
+ *  same amount of folding is far gentler on the top end.
+ *
+ *  Beyond |x*g| > 1 it folds; below that it's a mild compressive shaping, and
+ *  the caller crossfades from dry so FOLD at zero is exactly clean. */
+static inline float SineFold(float x, float g)
+{
+    return sinf(x * g * (PI_F * 0.5f));
+}
+
+/** One-pole coefficient that lands near the target in `t` seconds. */
+static inline float EnvCoef(float t, float sr)
+{
+    if(t < 0.0005f)
+        return 1.f;
+    float c = 3.f / (t * sr); /* tau = t/3, so ~95% of the way in t */
+    return c > 1.f ? 1.f : c;
+}
 
 class DroneVoice : public Voice
 {
@@ -93,29 +124,44 @@ class DroneVoice : public Voice
             drift_ph_[v]    = 0.17f + 0.41f * (float)v;
             drift_cents_[v] = 0.f;
         }
-        fold_l_.Init();
-        fold_r_.Init();
         dc_l_.Init(sr);
         dc_r_.Init(sr);
-        noise_l_.Init();
-        noise_r_.Init();
 
+        note_target_ = 36.f;
+        note_now_    = 36.f;
         f0_          = 65.4f;
+        glide_coef_  = 1.f;
         detune_      = 0.f;
         drift_amt_   = 0.f;
         drift_norm_  = 0.f;
         drift_rate_  = kRateLo;
-        fm_cents_    = 0.f;
-        fm_depth_    = 0.f;
-        noise_col_   = 0.5f;
-        noise_bleed_ = 0.f;
-        width_       = 0.6f;
         fold_amt_    = 0.f;
+        fold_gain_   = 1.f;
         sym_         = 0.f;
         sym_mod_     = 0.f;
+        width_       = 0.6f;
         bright_      = 1.f;
-        drift_tick_  = 0;
-        fm_tick_     = 0;
+        level_       = 0.8f;
+        first_harm_  = 1;
+
+        mangle_on_ = false;
+        crush_q_   = 65536.f;
+        ds_hold_   = 1;
+        ds_cnt_    = 0;
+        ds_l_ = ds_r_ = 0.f;
+
+        damp_coef_ = 1.f;
+        damp_l_ = damp_r_ = 0.f;
+
+        env_          = 0.f;
+        atk_coef_     = EnvCoef(0.01f, sr);
+        dec_coef_     = EnvCoef(1.f, sr);
+        gate_         = false;
+        gate_patched_ = false;
+        jack_armed_   = false;
+
+        drift_tick_ = 0;
+        pitch_tick_ = 0;
 
         SetAmps(1.f, kSlopeDark, 1.f);
         UpdateDrift();
@@ -128,19 +174,28 @@ class DroneVoice : public Voice
         {
             out[K_MIX]  = 0.6f;  /* octave 0 — roundf(-3 + 5v) == 0 for v in .5-.7 */
             out[K_TIME] = 0.45f; /* partials — a warm handful */
-            out[K_FBK]  = 0.f;   /* no noise FM */
+            out[K_FBK]  = 0.f;   /* no mangle */
             out[K_VERB] = 0.f;   /* no fold — starts clean */
             out[K_SIZE] = 0.35f; /* a little drift */
             out[K_LPF]  = 0.35f; /* tilt — dark-ish */
         }
-        else
+        else if(layer == LAYER_SHIFT)
         {
             out[K_MIX]  = 0.5f;  /* fine tune 0 */
             out[K_TIME] = 1.f;   /* even + odd harmonics */
-            out[K_FBK]  = 0.5f;  /* pink */
+            out[K_FBK]  = 0.5f;  /* mangle character — half crush, half hold */
             out[K_VERB] = 0.5f;  /* symmetry centred */
             out[K_SIZE] = 0.25f; /* drift rate — slow */
             out[K_LPF]  = 0.6f;  /* width */
+        }
+        else
+        {
+            out[K_MIX]  = 0.f;                                /* no glide */
+            out[K_TIME] = UnmapExp(0.01f, kAtkMin, kAtkMax);  /* 10 ms attack */
+            out[K_FBK]  = UnmapExp(1.f, kDecMin, kDecMax);    /* 1 s decay */
+            out[K_VERB] = 0.15f;                              /* damp mostly open */
+            out[K_SIZE] = 0.f;                                /* stack starts at 1 */
+            out[K_LPF]  = 0.8f;                               /* level */
         }
     }
 
@@ -148,25 +203,35 @@ class DroneVoice : public Voice
 
     void SetControls(const Ctl& c) override
     {
-        // ---- pitch --------------------------------------------------------
+        // ---- pitch, with optional glide -----------------------------------
         float oct  = roundf(MapLin(c.p[K_MIX], kOctLo, kOctHi));
         float fine = MapLin(c.alt[K_MIX], -1.f, 1.f);
-        float note = c.note + oct * 12.f + fine;
-        f0_        = daisysp::mtof(note);
-        if(f0_ < kMinFreq)
-            f0_ = kMinFreq;
+        note_target_ = c.note + oct * 12.f + fine;
+        /* glide is smoothed in pitch, not frequency, so it tracks musically */
+        glide_coef_  = EnvCoef(MapLin(c.alt2[K_MIX], 0.f, kGlideMax), sr_)
+                       * (float)kPitchDiv;
+        if(glide_coef_ > 1.f)
+            glide_coef_ = 1.f;
 
         // ---- the additive stack -------------------------------------------
         float partials = MapLin(c.p[K_TIME], 1.f, (float)kNumPartials);
         float slope    = MapLin(c.p[K_LPF], kSlopeDark, kSlopeBright);
         SetAmps(partials, slope, c.alt[K_TIME]);
 
+        /* where the series starts. Above 1 the fundamental is gone and what's
+         * left is a shifted harmonic cluster — hollow, bell-ish. */
+        int first = 1 + (int)(Clamp01f(c.alt2[K_SIZE]) * (kMaxFirstHarm - 0.001f));
+        if(first != first_harm_)
+        {
+            first_harm_ = first;
+            for(int v = 0; v < kNumVoices; v++)
+                osc_[v].SetFirstHarmIdx(first);
+        }
+
         // ---- fold ---------------------------------------------------------
-        fold_amt_ = c.p[K_VERB];
-        sym_      = MapLin(c.alt[K_VERB], -0.5f, 0.5f);
-        float gain = 1.f + fold_amt_ * (kFoldMax - 1.f);
-        fold_l_.SetGain(gain);
-        fold_r_.SetGain(gain);
+        fold_amt_  = c.p[K_VERB];
+        sym_       = MapLin(c.alt[K_VERB], -0.5f, 0.5f);
+        fold_gain_ = 1.f + fold_amt_ * (kFoldMax - 1.f);
 
         // ---- movement -----------------------------------------------------
         drift_norm_ = c.p[K_SIZE];
@@ -174,13 +239,33 @@ class DroneVoice : public Voice
         drift_amt_  = drift_norm_ * kDriftMax;
         drift_rate_ = MapExp(c.alt[K_SIZE], kRateLo, kRateHi);
 
-        // ---- noise: depth is curved so the bottom of the knob is gentle ---
-        float n      = powf(Clamp01f(c.p[K_FBK]), kFmCurve);
-        fm_depth_    = n * kFmCentsMax;
-        noise_bleed_ = n * kNoiseBleed;
-        noise_col_   = c.alt[K_FBK];
+        // ---- mangle: bitcrush and sample-hold, split by CHARACTER ---------
+        float m   = Clamp01f(c.p[K_FBK]);
+        float chr = Clamp01f(c.alt[K_FBK]);
+        mangle_on_ = m > 0.001f;
+        ds_hold_   = 1 + (int)(m * (1.f - chr) * (float)(kDsMax - 1) + 0.5f);
+        crush_q_   = powf(2.f, kBitsMax - m * chr * (kBitsMax - kBitsMin));
 
+        // ---- damp, width, level -------------------------------------------
+        float fc   = MapExp(c.alt2[K_VERB], kDampHi, kDampLo);
+        damp_coef_ = 1.f - expf(-TWOPI_F * fc / sr_);
+        if(damp_coef_ > 1.f)
+            damp_coef_ = 1.f;
         width_ = c.alt[K_LPF];
+        level_ = c.alt2[K_LPF];
+
+        // ---- envelope -----------------------------------------------------
+        atk_coef_ = EnvCoef(MapExp(c.alt2[K_TIME], kAtkMin, kAtkMax), sr_);
+        dec_coef_ = EnvCoef(MapExp(c.alt2[K_FBK], kDecMin, kDecMax), sr_);
+
+        /* The jack has to read low once before it can be trusted, and only the
+         * JACK counts -- not c.gate, which also carries the manual button tap.
+         * Latching on the tap is exactly what silenced this mode before. */
+        if(!jack_armed_ && !c.gate_jack)
+            jack_armed_ = true;
+        if(jack_armed_ && c.gate_jack)
+            gate_patched_ = true;
+        gate_ = c.gate;
     }
 
     void Process(float& out_l, float& out_r) override
@@ -190,18 +275,15 @@ class DroneVoice : public Voice
             drift_tick_ = 0;
             UpdateDrift();
         }
-
-        /* noise runs every sample: the direct bleed needs it, and the FM
-         * modulator is taken from the same source a few times per period */
-        float nl = noise_l_.Process(noise_col_);
-        float nr = noise_r_.Process(noise_col_);
-
-        if(++fm_tick_ >= kFmDiv)
+        if(++pitch_tick_ >= kPitchDiv)
         {
-            fm_tick_  = 0;
-            fm_cents_ = nl * fm_depth_;
+            pitch_tick_ = 0;
             UpdateFreqs();
         }
+
+        /* no cable in the gate jack: this stays a drone, full stop */
+        float target = gate_patched_ ? (gate_ ? 1.f : 0.f) : 1.f;
+        daisysp::fonepole(env_, target, target > env_ ? atk_coef_ : dec_coef_);
 
         float half = 0.5f * width_;
         float l = 0.f, r = 0.f;
@@ -218,19 +300,45 @@ class DroneVoice : public Voice
         l *= g;
         r *= g;
 
-        l = dc_l_.Process(fold_l_.Process(l)) * kOutLevel;
-        r = dc_r_.Process(fold_r_.Process(r)) * kOutLevel;
-
-        if(noise_bleed_ > 0.0001f)
+        // ---- fold: smooth, and crossfaded from dry so 0 is exactly clean --
+        if(fold_amt_ > 0.0001f)
         {
-            /* fold the two noise sources together as WIDTH closes */
-            float nm = 0.5f * (nl + nr);
-            l += (nm + width_ * (nl - nm)) * noise_bleed_;
-            r += (nm + width_ * (nr - nm)) * noise_bleed_;
+            float ol = (sym_ + sym_mod_) * fold_amt_;
+            float orr = (sym_ - sym_mod_) * fold_amt_;
+            l += fold_amt_ * (SineFold(l + ol, fold_gain_) - l);
+            r += fold_amt_ * (SineFold(r + orr, fold_gain_) - r);
         }
 
-        out_l = tanhf(l);
-        out_r = tanhf(r);
+        // ---- mangle -------------------------------------------------------
+        if(mangle_on_)
+        {
+            if(crush_q_ < 30000.f)
+            {
+                l = roundf(l * crush_q_) / crush_q_;
+                r = roundf(r * crush_q_) / crush_q_;
+            }
+            if(ds_hold_ > 1)
+            {
+                if(++ds_cnt_ >= ds_hold_)
+                {
+                    ds_cnt_ = 0;
+                    ds_l_   = l;
+                    ds_r_   = r;
+                }
+                l = ds_l_;
+                r = ds_r_;
+            }
+        }
+
+        // ---- damp, DC, level, envelope ------------------------------------
+        daisysp::fonepole(damp_l_, l, damp_coef_);
+        daisysp::fonepole(damp_r_, r, damp_coef_);
+        l = dc_l_.Process(damp_l_);
+        r = dc_r_.Process(damp_r_);
+
+        float out = level_ * env_;
+        out_l     = tanhf(l * out);
+        out_r     = tanhf(r * out);
     }
 
   private:
@@ -285,42 +393,48 @@ class DroneVoice : public Voice
             if(v == 0)
                 sym_mod_ = lfo * drift_norm_ * kSymMotion;
         }
-
-        /* offset only bites once we're actually folding, so SYMMETRY can't
-         * shove a clean signal off-centre */
-        fold_l_.SetOffset((sym_ + sym_mod_) * fold_amt_);
-        fold_r_.SetOffset((sym_ - sym_mod_) * fold_amt_);
+        /* sym_mod_ is applied in Process, where the fold happens — scaled by
+         * FOLD so SYMMETRY can't push a clean signal off centre */
     }
 
-    /** Retune the three voices from the drift offsets plus the current noise
-     *  FM sample. Runs every kFmDiv samples — fast enough for the noise to
-     *  read as grain rather than as a wobble. */
+    /** Glide the pitch toward its target and retune the three voices from the
+     *  drift offsets. Runs every kPitchDiv samples. */
     void UpdateFreqs()
     {
+        daisysp::fonepole(note_now_, note_target_, glide_coef_);
+        f0_ = daisysp::mtof(note_now_);
+        if(f0_ < kMinFreq)
+            f0_ = kMinFreq;
+
         for(int v = 0; v < kNumVoices; v++)
-        {
-            float cents = drift_cents_[v] + fm_cents_;
-            osc_[v].SetFreq(f0_ * powf(2.f, cents * (1.f / 1200.f)));
-        }
+            osc_[v].SetFreq(f0_
+                            * powf(2.f, drift_cents_[v] * (1.f / 1200.f)));
     }
 
     daisysp::HarmonicOscillator<kNumPartials> osc_[kNumVoices];
-    daisysp::Wavefolder                       fold_l_, fold_r_;
     daisysp::DcBlock                          dc_l_, dc_r_;
-    ColourNoise                               noise_l_, noise_r_;
 
     float amps_[kNumPartials];
     float drift_ph_[kNumVoices];
     float drift_cents_[kNumVoices];
     float sr_;
-    float f0_;
+    float note_target_, note_now_, f0_, glide_coef_;
     float detune_, drift_amt_, drift_norm_, drift_rate_;
-    float fm_cents_, fm_depth_;
-    float noise_col_, noise_bleed_;
-    float width_;
-    float fold_amt_, sym_, sym_mod_;
-    float bright_;
-    int   drift_tick_, fm_tick_;
+    float fold_amt_, fold_gain_, sym_, sym_mod_;
+    float width_, bright_, level_;
+    int   first_harm_;
+
+    bool  mangle_on_;
+    float crush_q_;
+    int   ds_hold_, ds_cnt_;
+    float ds_l_, ds_r_;
+
+    float damp_coef_, damp_l_, damp_r_;
+
+    float env_, atk_coef_, dec_coef_;
+    bool  gate_, gate_patched_, jack_armed_;
+
+    int   drift_tick_, pitch_tick_;
 };
 
 Voice* CreateDroneVoice(void* mem, size_t bytes)

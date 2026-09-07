@@ -7,7 +7,7 @@ instead of processing it.
 
 | mode | STATE led (right) | engine | status |
 |------|-------------------|--------|--------|
-| 1 | **off** | **DRONE** — additive stack + Buchla wavefolder + noise FM | implemented |
+| 1 | **off** | **DRONE** — additive stack + wavefolder + bitcrush | implemented |
 | 2 | **on** | **ACID** — Open303 TB-303 model | implemented |
 | 3 | **blinking** | **PERC** — FM percussion, kick → hat off one voice | implemented |
 
@@ -17,12 +17,21 @@ instead of processing it.
 
 ## Panel
 
-**LEFT button (A) is SHIFT.** Hold it and the six knobs address a second layer.
-**Tap it** (under 250 ms) and the module plays a manual note — useful for
-bring-up, and for hearing it with nothing patched.
+**Both buttons open a shift layer when HELD**, giving three layers of six:
 
-Knobs use **catch-on-move takeover**: switching mode or layer never jumps a
-parameter. A knob is ignored until you move it ~2% of its travel, then it takes
+| | left LED |
+|---|---|
+| plain knobs | follows the gate |
+| **hold LEFT (A)** | blinks |
+| **hold RIGHT (B)** | blinks twice as fast |
+
+**Tapping the RIGHT button still cycles the mode** — only a hold shifts. (The
+mode now changes on release, since a press can't yet be told apart from the
+start of a hold.) **Tapping the LEFT button** plays a manual note, useful for
+bring-up and for hearing the thing with nothing patched.
+
+Knobs use **catch-on-move takeover** across all 3 modes × 3 layers × 6 knobs:
+switching mode or layer never jumps a parameter. A knob is ignored until you move it ~2% of its travel, then it takes
 over. (A knob already sitting on the stored value takes over immediately.)
 
 ### Shared jacks — all modes
@@ -38,35 +47,41 @@ over. (A knob already sitting on the stored value takes over immediately.)
 
 ### Mode 1 — DRONE (STATE led off)
 
-Additive, not subtractive: there is no filter anywhere in the path. It starts at
-a pure sine and *adds* harmonics — a 16-partial stack shaped by three controls,
-then a Buchla-style triangle wavefolder with a symmetry offset for the harmonics
-an additive stack can't reach. Three copies of the stack drift against each
-other for the beating.
+Additive, not subtractive: there is no tone filter in the path. It starts at a
+pure sine and *adds* harmonics — a 16-partial stack shaped by four controls,
+then a smooth wavefolder with a symmetry offset, then MANGLE. Three copies of
+the stack drift against each other for the beating.
 
-**It always sounds.** V/OCT alone is enough; the gate jack is ignored in this
-mode, and nothing but a mode switch can silence it.
+| knob | base | hold LEFT | hold RIGHT |
+|------|------|-----------|------------|
+| MIX (top) | **OCTAVE** −3…+2 | **FINE TUNE** ±1 st | **GLIDE** 0…4 s |
+| TIME (mid L) | **PARTIALS** 1…16 | **EVEN/ODD** | **ATTACK** 1 ms…4 s |
+| FBK (mid R) | **MANGLE** | **MANGLE CHAR** hold ↔ crush | **DECAY** 1 ms…8 s |
+| VERB (bot L) | **FOLD** | **SYMMETRY** | **DAMP** |
+| SIZE (bot M) | **DRIFT** | **DRIFT RATE** 0.02…0.5 Hz | **BASE PARTIAL** 1…8 |
+| LPF (bot R) | **TILT** dark ↔ bright | **WIDTH** mono ↔ wide | **LEVEL** |
 
-| knob | base layer | hold A (shift) |
-|------|-----------|----------------|
-| MIX (top) | **OCTAVE** −3…+2, detented | **FINE TUNE** ±1 semitone |
-| TIME (mid L) | **PARTIALS** 1…16 | **EVEN/ODD** all ↔ odd only |
-| FBK (mid R) | **NOISE** — FM depth, to ±9 semitones | **NOISE COLOUR** brown → pink → white |
-| VERB (bot L) | **FOLD** — wavefolder timbre | **SYMMETRY** — fold offset |
-| SIZE (bot M) | **DRIFT** — detune + motion | **DRIFT RATE** 0.02…0.5 Hz |
-| LPF (bot R) | **TILT** — dark ↔ bright | **WIDTH** mono ↔ wide |
+**With no cable in the gate jack it stays a drone.** Patch one and it becomes an
+attack / hold-while-held / decay envelope. The jack must read low once and then
+high before the envelope takes over, so neither a floating input nor the manual
+button tap can latch it — that latch is what silenced this mode before.
 
-**Noise is a modulator here, not a layer.** It pushes the frequency of the whole
-stack around rather than sitting on top as hiss, so the tone itself goes grainy
-and unstable. That makes NOISE COLOUR a character control instead of a tone
-control: brown is a slow drunken wobble, pink burbles, white is fizz and grain.
-Only a small, curved amount of noise is heard directly, for air. The knob is
-tapered (`kFmCurve`) so the bottom of its travel stays gentle.
+**MANGLE replaces the old noise layer.** Bitcrush quantises the wave, sample-hold
+freezes it a few samples at a time, and MANGLE CHARACTER slides between them —
+one end pure aliasing, the other pure quantisation. It sits *after* the folder,
+so the fold stays smooth and the mangle is the last thing to happen, with DAMP
+on hand to take the top off.
+
+**The folder is a sine fold, not a triangle fold.** daisysp's `Wavefolder` turns
+around on hard corners, which sprayed high harmonics and read as clipping rather
+than folding — unpredictably so, since the drift moves the level across fold
+boundaries. `SineFold` turns around smoothly, so the same amount of folding is
+far gentler up top. FOLD at zero crossfades to dry, so it is exactly clean.
 
 Basic shapes, since the stack can make all of them: **sine** = PARTIALS at
 minimum. **Saw** = TILT to slope 1 (around 11 o'clock), PARTIALS up, EVEN/ODD
 full. **Square** = same but EVEN/ODD to odd only. **Triangle** = odd only with
-TILT darker. FOLD then takes any of them somewhere else.
+TILT darker. FOLD and MANGLE then take any of them somewhere else.
 
 ### Mode 2 — ACID (STATE led on)
 
@@ -215,9 +230,10 @@ firmware changes. Worth doing before mode 2 lands.
 - **CPU load is unmeasured.** Open303 runs 4× oversampled in double precision;
   estimated 20–30% at 48 kHz/480 MHz, but that's arithmetic, not a measurement.
   The drone mode is far cheaper — one `sinf` per voice per sample.
-- The drone's wavefolder is a hard triangle fold, so heavy FOLD on a bright,
-  many-partial stack can alias. It's tame at the low fundamentals this mode is
-  built for; if it bites, `kFoldMax` is the knob.
+- The drone's folder is smooth now, but it still isn't oversampled — heavy FOLD
+  on a bright, many-partial stack can alias. DAMP is the immediate fix; `kFoldMax`
+  is the constant.
+- The hold-right layer is unassigned in acid and perc modes. Six free slots each.
 - Drone gain staging is set so the worst case — three voices in phase, bright
   stack, brightness makeup applied — stays under 1.0 into the folder, which is
   what keeps FOLD at zero genuinely clean. If you raise `kBrightLift` or

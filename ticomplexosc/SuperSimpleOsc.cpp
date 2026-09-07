@@ -97,11 +97,13 @@ static uint32_t gate_flash_till = 0;
 static uint32_t trig_flash_till = 0;
 static uint32_t last_trig_ms    = 0;
 
-// button A doubles as a manual note trigger on a short tap
+// both buttons distinguish a tap from a hold
 static const uint32_t kTapMs        = 250; /* shorter than this = a tap */
 static const uint32_t kManualNoteMs = 150; /* length of the manual note */
 static uint32_t       a_press_ms    = 0;
 static uint32_t       manual_till   = 0;
+static uint32_t       b_press_ms    = 0;
+static bool           b_held        = false; /* right button held past kTapMs */
 
 // ---------------------------------------------------------------------------
 void AudioCallback(AudioHandle::InputBuffer,
@@ -112,17 +114,32 @@ void AudioCallback(AudioHandle::InputBuffer,
     uint32_t now = System::GetNow();
 
     // --- buttons -----------------------------------------------------------
+    /* TimeHeldMs() reads 0 once the button is released, so time taps here.
+     * The mode now changes on RELEASE, not press — a press can't yet be told
+     * apart from the start of a hold. */
     if(panel.button_b.RisingEdge())
-        req_mode = (req_mode + 1) % NUM_MODES; /* queue; commit after fade-out */
+    {
+        b_press_ms = now;
+        b_held     = false;
+    }
+    if(panel.button_b.Pressed() && (now - b_press_ms) >= kTapMs)
+        b_held = true;
+    if(panel.button_b.FallingEdge())
+    {
+        if(!b_held)
+            req_mode = (req_mode + 1) % NUM_MODES; /* commit after fade-out */
+        b_held = false;
+    }
 
-    /* TimeHeldMs() reads 0 once the button is released, so time the tap here */
     if(panel.button_a.RisingEdge())
         a_press_ms = now;
     if(panel.button_a.FallingEdge() && (now - a_press_ms) < kTapMs)
         manual_till = now + kManualNoteMs;
 
-    bool shift = panel.button_a.Pressed();
-    int  layer = shift ? ti::LAYER_SHIFT : ti::LAYER_BASE;
+    /* the deeper layer wins if somehow both are held */
+    bool shift  = panel.button_a.Pressed();
+    int  layer  = b_held ? ti::LAYER_SHIFT2
+                         : (shift ? ti::LAYER_SHIFT : ti::LAYER_BASE);
 
     // --- commit a pending mode change once we've faded to silence ----------
     if(req_mode != cur_mode && fade <= 0.f)
@@ -141,7 +158,8 @@ void AudioCallback(AudioHandle::InputBuffer,
     bank.Process(knob, cur_mode, layer);
 
     // --- gates -------------------------------------------------------------
-    bool gate     = panel.ClkIn() || (now < manual_till);
+    bool gate_jack = panel.ClkIn();
+    bool gate      = gate_jack || (now < manual_till);
     bool gate_on  = gate && !prev_gate;
     bool gate_off = !gate && prev_gate;
     prev_gate     = gate;
@@ -162,13 +180,15 @@ void AudioCallback(AudioHandle::InputBuffer,
         float v = bank.Get(cur_mode, ti::LAYER_BASE, p);
         if(p != voct) /* the V/OCT jack is not an attenuator for its knob */
             v += panel.Cv((Param)p);
-        c.p[p]   = ti::Clamp01f(v);
-        c.alt[p] = bank.Get(cur_mode, ti::LAYER_SHIFT, p);
+        c.p[p]    = ti::Clamp01f(v);
+        c.alt[p]  = bank.Get(cur_mode, ti::LAYER_SHIFT, p);
+        c.alt2[p] = bank.Get(cur_mode, ti::LAYER_SHIFT2, p);
     }
     c.note     = voct >= 0 ? kVoctBase + panel.Cv((Param)voct) * kVoctSpan
                            : kVoctBase;
-    c.gate     = gate;
-    c.gate_on  = gate_on;
+    c.gate      = gate;
+    c.gate_jack = gate_jack;
+    c.gate_on   = gate_on;
     c.gate_off = gate_off;
     c.accent   = panel.FreezeGate();
     c.shift    = shift;
@@ -206,8 +226,15 @@ void AudioCallback(AudioHandle::InputBuffer,
     }
     panel.SetLedFreeze(state_led);
 
-    // left LED (CLOCK) = shift indicator, otherwise gate activity
-    panel.SetLedTime(shift ? ((now >> 6) & 1) : (gate || now < gate_flash_till));
+    // left LED (CLOCK) = which layer is showing, otherwise gate activity
+    bool time_led;
+    if(b_held)
+        time_led = (now >> 5) & 1; /* layer 2 — twice as fast */
+    else if(shift)
+        time_led = (now >> 6) & 1; /* layer 1 */
+    else
+        time_led = gate || now < gate_flash_till;
+    panel.SetLedTime(time_led);
 
     panel.SetClkOut(gate);
 }

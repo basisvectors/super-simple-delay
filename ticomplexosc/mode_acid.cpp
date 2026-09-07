@@ -153,7 +153,7 @@ class AcidVoice : public Voice
             out[K_SIZE] = 0.5f;                                   /* resonance 50% */
             out[K_LPF]  = UnmapExp(1000.f, kCutoffMin, kCutoffMax);
         }
-        else
+        else if(layer == LAYER_SHIFT)
         {
             out[K_MIX]  = 0.f;                                    /* drive off */
             out[K_TIME] = 60.f / kSlideMaxMs;                     /* 303 slide */
@@ -161,6 +161,12 @@ class AcidVoice : public Voice
             out[K_VERB] = 0.f;                                    /* saw */
             out[K_SIZE] = (-12.f - kVolMinDb) / (kVolMaxDb - kVolMinDb);
             out[K_LPF]  = 0.5f;                                   /* fine tune 0 */
+        }
+        else
+        {
+            /* hold-right layer: unassigned in this mode */
+            for(int i = 0; i < kNumKnobs; i++)
+                out[i] = 0.5f;
         }
     }
 

@@ -33,11 +33,14 @@ enum Knob
     K_LPF      /**< bottom row, right  */
 };
 
-/** Two control layers per mode: the plain knobs, and "hold button A". */
+/** Three control layers per mode: the plain knobs, "hold the left button",
+ *  and "hold the right button". Tapping the right button still cycles modes —
+ *  only a hold opens the second shift layer. */
 enum Layer
 {
     LAYER_BASE = 0,
-    LAYER_SHIFT,
+    LAYER_SHIFT,  /**< hold button A (left)  */
+    LAYER_SHIFT2, /**< hold button B (right) */
     NUM_LAYERS
 };
 
@@ -46,12 +49,17 @@ struct Ctl
 {
     float sr; /**< audio sample rate */
 
-    float p[kNumKnobs];   /**< base-layer knob values + CV, 0..1 */
-    float alt[kNumKnobs]; /**< shift-layer knob values, 0..1 (no CV) */
+    float p[kNumKnobs];    /**< base-layer knob values + CV, 0..1 */
+    float alt[kNumKnobs];  /**< hold-left layer, 0..1 (no CV) */
+    float alt2[kNumKnobs]; /**< hold-right layer, 0..1 (no CV) */
 
     float note; /**< pitch as a float MIDI note number (V/OCT + tune) */
 
-    bool gate;     /**< gate/trigger jack level (clk_in) */
+    bool gate;      /**< gate level: the jack OR a manual button tap */
+    bool gate_jack; /**< the clk_in jack alone — no manual tap mixed in, so a
+                     *   voice can tell "a cable is patched" from "someone
+                     *   pressed the button". Latching on `gate` instead is
+                     *   what silenced the drone after a single test tap. */
     bool gate_on;  /**< gate went high during this block */
     bool gate_off; /**< gate went low during this block */
     bool accent;   /**< accent jack level (freeze_gate) */
