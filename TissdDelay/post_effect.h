@@ -7,7 +7,7 @@
  *
  *      audio in -> tape delay -> [MIX dry/wet] -> POST EFFECT -> out
  *
- *  Each effect gets TWO panel controls:
+ *  Each effect gets THREE panel controls:
  *    - VERB knob -> dry/wet crossfade. Handled BY THE FIRMWARE, not by your
  *      class: your Process() always returns the 100% wet signal and the
  *      wrapper crossfades. This guarantees "knob at 0 = bit-exact dry" for
@@ -15,6 +15,11 @@
  *    - SIZE knob -> SetParam(), your effect's one macro parameter
  *      (size for the reverb, rate for a chorus, pitch for a shifter, ...).
  *      Both SIZE knob and its CV jack are already summed and clamped 0..1.
+ *    - button B (tap) -> SetAlt(), your effect's mode toggle (plate<->
+ *      shimmer on the stock reverb; whatever you like on yours). Optional:
+ *      the base class provides a no-op, so existing effects still compile.
+ *      Note button B LONG-press is owned by the firmware (reverse toggle)
+ *      and never reaches the slot.
  *
  *  TO WRITE A NEW EFFECT
  *  ---------------------
@@ -76,6 +81,10 @@ class PostEffect
     /** the SIZE knob (knob + CV, clamped 0..1) — your macro parameter.
      *  Called once per audio block. */
     virtual void SetParam(float p) = 0;
+
+    /** button B tap — your mode toggle (plate<->shimmer, ...).
+     *  Default: ignored, so effects that don't need it compile as-is. */
+    virtual void SetAlt(bool alt) {}
 
     /** process one sample frame; write the 100% WET signal to outL/outR.
      *  The firmware crossfades dry<->wet with the VERB knob outside. */

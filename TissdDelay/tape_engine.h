@@ -18,6 +18,26 @@
  *   - wow (slow sine) + flutter (smoothed noise) read-position modulation,
  *     both killed during freeze, exactly like gen ('Flutter = H ? 0 : ...')
  *
+ *  Performance gestures added on top of the gen~ port:
+ *
+ *   - SWELL (button A, momentary): dub-style feedback swell. Uses the same
+ *     unity-record-path trick as freeze (loop gain -> 0.9995, AGC drive
+ *     faded out) but does NOT mute the input — phrases keep writing into a
+ *     loop that no longer decays, so layers stack and the saturator is the
+ *     only ceiling. Fast attack (~12 ms) to grab the loop, slow release
+ *     (~140 ms) to hand it back to the FBK knob gently.
+ *   - STUTTER (freeze-gate jack, while high): the tape HALTS (write pointer
+ *     freezes) and the last [current delay time] of material loops. Slice =
+ *     delay time, so the TIME knob sets loop length AND repeat rate live;
+ *     when clocked, the divided time gives musical phrase lengths,
+ *     Microcosm-style. De-clicked three ways: (1) the loop plays through
+ *     TWO sin^2-windowed heads half a slice apart, windows summing to 1 —
+ *     every wrap (the splice) happens at zero gain under the other head's
+ *     full-gain middle, same trick as the reverse heads, so there's no
+ *     per-loop click and no level dip; (2) engage crossfades over ~4 ms
+ *     from the freeze-framed play head; (3) release fades over ~15 ms back
+ *     to the live head while the stutter heads drift out at 1x.
+ *
  *  Fixes vs the old TapeDelay.cpp port:
  *   1. Freeze needs no magic 0.85 'gain stability fix': freeze crossfades the
  *      loop gain to 0.9995 and the amp-sim drive out of the loop — stable by
@@ -90,6 +110,13 @@ class TapeEngine
     void SetCutoff(float hz) { target_cutoff_ = fclamp(hz, 60.f, 19000.f); }
     void SetFreeze(bool f) { freeze_ = f; }
     void SetReverse(bool r) { reverse_ = r; }
+    /** swell = momentary dub-style feedback jump (button A hold): loop gain
+     *  to ~100% with a unity record path while the input KEEPS writing */
+    void SetSwell(bool s) { swell_ = s; }
+    /** stutter = gate-held loop of the most recent delay-time of tape (the
+     *  freeze-gate jack). Halts the write pointer; slice = current delay
+     *  time, so knob moves resize the loop live */
+    void SetStutter(bool s) { stutter_ = s; }
 
     // --- per-sample processing ----------------------------------------------
 
@@ -111,19 +138,27 @@ class TapeEngine
         float agc    = env_ * 0.72f + 0.80f;         /* 0.80 .. 1.52 */
         float compen = fminf(1.0f / agc, 1.0f); /* trim only, never boost */
 
-        /* freeze: mute input, lock loop gain near unity, and crossfade the
-         * AGC drive AND the drive constant out so the loop passes through
-         * untouched and can't creep loud (fix #1) */
-        float frz       = freeze_amt_;
-        float loop_gain = fb_gain_ * (1.f - frz) + 0.9995f * frz;
-        float in_gain   = 1.f - frz;
-        float drive     = kDrive * (1.f - frz) + frz;
-        agc             = agc * (1.f - frz) + frz;
-        compen          = compen * (1.f - frz) + frz;
+        /* freeze + swell: freeze mutes the input and locks the loop; swell
+         * (momentary, button A) jumps the loop to ~100% with the same unity
+         * record path but keeps the input WRITING — layers stack into a
+         * growing, saturating loop (fix #1 trick, performance edition).
+         * Asymmetric smoothing: grab fast (~12ms), release slow (~140ms). */
+        float swt = swell_ ? 1.f : 0.f;
+        float sds = swt - swell_amt_;
+        swell_amt_ += (swt > swell_amt_) ? sds * kSwellAtk : sds * kSwellRel;
 
-        /* wow + flutter (gen kills all mechanical modulation in Hold) */
+        float frz       = freeze_amt_;
+        float uni       = fmaxf(frz, swell_amt_); /* unity record-path amt */
+        float loop_gain = fb_gain_ * (1.f - uni) + 0.9995f * uni;
+        float in_gain   = 1.f - frz; /* freeze mutes input; swell does not */
+        float drive     = kDrive * (1.f - uni) + uni;
+        agc             = agc * (1.f - uni) + uni;
+        compen          = compen * (1.f - uni) + uni;
+
+        /* wow + flutter (gen kills all mechanical modulation in Hold; we
+         * also kill it in stutter — the slice head reads a clean offset) */
         float modL = 0.f, modR = 0.f;
-        if(frz < 0.01f)
+        if(frz < 0.01f && !stutter_)
         {
             wow_ph_ += kWowRate / sr_;
             if(wow_ph_ >= 1.f)
@@ -136,6 +171,41 @@ class TapeEngine
             modL       = wow * kWowDepth + flutter_ * kFlutDepth;
             modR       = wowq * kWowDepth - flutter_ * kFlutDepth;
         }
+
+        /* stutter (freeze-gate jack, while high): the tape HALTS — no
+         * writes, so offsets behind the frozen write pointer are fixed —
+         * and TWO heads loop the last D samples (= current delay time) in
+         * chronological order, half a slice apart, with sin^2 windows that
+         * sum to 1: each head's wrap (the splice) lands at window 0, under
+         * the other head's full-gain middle — no per-loop click, no level
+         * dip. D tracks the smoothed delay time, so the TIME knob resizes
+         * the slice (and the repeat rate) while the gate is held. */
+        float sta = stutter_ ? 1.f : 0.f;
+        float tds = sta - stutter_amt_;
+        stutter_amt_ += (sta > stutter_amt_) ? tds * kStutAtk : tds * kStutRel;
+
+        if(stutter_)
+        {
+            if(!stutter_was_)
+                stut_ph_ = 0.f;
+            float D   = delay_samps_;
+            stut_ph_ += 1.f / D;
+            if(stut_ph_ >= 1.f)
+                stut_ph_ -= 1.f;
+            float p2 = stut_ph_ + 0.5f;
+            if(p2 >= 1.f)
+                p2 -= 1.f;
+            stut_off1_ = 2.f + (1.f - stut_ph_) * (D - 2.f);
+            stut_off2_ = 2.f + (1.f - p2) * (D - 2.f);
+            float w1   = sinf(stut_ph_ * PI_F);
+            stut_w1_   = w1 * w1;
+            float w2   = sinf(p2 * PI_F);
+            stut_w2_   = w2 * w2;
+        }
+        stutter_was_ = stutter_;
+        /* on release the offsets/windows stay latched: the heads keep
+         * reading (now chasing the moving write pointer, so they drift out
+         * of the slice at 1x) while stutter_amt_ fades them to zero */
 
         wetL = ProcessChannel(ch_[0],
                               line_[0],
@@ -195,20 +265,28 @@ class TapeEngine
                          float           drive,
                          float           dtime)
     {
-        /* RECORD (gen: saturation stage) — input + feedback through tnhLam.
-         * Net small-signal record gain is ~0.9 (agc*drive*compen at rest),
-         * so repeats never come back hotter than they went in; the saturator
-         * bounds the loop even above-unity feedback, so runaway is musical. */
-        float wd  = in + c.fb * loop_gain;
-        float sat = tnhLam(wd * agc * drive) * compen;
-        line.Write(sat);
+        /* RECORD (gen: saturation stage) — input + feedback through
+         * tnhLam. Skipped while the tape is halted (stutter): the write
+         * pointer freezes, so the slice behind it stays put. Net
+         * small-signal record gain is ~0.9 (agc*drive*compen at rest), so
+         * repeats never come back hotter than they went in; the saturator
+         * bounds the loop even above-unity feedback, so runaway is
+         * musical. */
+        if(!stutter_)
+        {
+            float wd  = in + c.fb * loop_gain;
+            float sat = tnhLam(wd * agc * drive) * compen;
+            line.Write(sat);
+        }
 
-        /* PLAY HEAD 1 (gen: 'real' Tape Head 1, always on, always forward) */
+        /* PLAY HEAD 1 (gen: 'real' Tape Head 1, always on, forward). On a
+         * halted tape this reads the same sample every time — a DC
+         * freeze-frame, which only sounds through the engage fade. */
         float fwd = line.ReadHermite(dtime);
 
         /* REVERSE — two heads half a loop apart, sin^2 windows (fix #3).
          * Offset behind the write pointer ramps 2..D, so each head sweeps
-         * backward through the last D samples = reversed playback at 1x. */
+         * backward through the last D samples = reversed at 1x. */
         float tap = fwd;
         if(rev_xfade_ > 0.001f)
         {
@@ -226,6 +304,18 @@ class TapeEngine
             float rev = line.ReadHermite(2.f + c.rp * dtime) * w1
                         + line.ReadHermite(2.f + p2 * dtime) * w2;
             tap = fwd + (rev - fwd) * rev_xfade_;
+        }
+
+        /* STUTTER — the sin^2-windowed looping pair, blended over the
+         * normal tap by the engage/release fade (stutter_amt_). Still
+         * runs through the shared tone / duck / limit chain below so
+         * stutters keep the tape voice; ducking stays live, so loops
+         * duck under fresh playing. */
+        if(stutter_amt_ > 0.0005f)
+        {
+            float stut = line.ReadHermite(stut_off1_) * stut_w1_
+                         + line.ReadHermite(stut_off2_) * stut_w2_;
+            tap = tap * (1.f - stutter_amt_) + stut * stutter_amt_;
         }
 
         /* TRAP FILTERS, '201' topology (gen lines ~1102-1110):
@@ -265,6 +355,19 @@ class TapeEngine
     float target_cutoff_ = 4000.f, cutoff_ = 4000.f;
     float rev_xfade_ = 0.f, freeze_amt_ = 0.f;
     bool  freeze_ = false, reverse_ = false;
+
+    /* performance gestures */
+    bool  swell_ = false, stutter_ = false, stutter_was_ = false;
+    float swell_amt_ = 0.f, stut_ph_ = 0.f;
+    /* stutter blend + latched head state (offsets/windows latch on release
+     * so the fade-out reads a coherent slice while the tape resumes) */
+    float stutter_amt_ = 0.f;
+    float stut_off1_ = 2.f, stut_off2_ = 2.f;
+    float stut_w1_ = 0.f, stut_w2_ = 0.f;
+    static constexpr float kSwellAtk = 1.f / 576.f;  /* ~12ms  @48k */
+    static constexpr float kSwellRel = 1.f / 6720.f; /* ~140ms @48k */
+    static constexpr float kStutAtk  = 1.f / 72.f;   /* ~1.5ms @48k */
+    static constexpr float kStutRel  = 1.f / 288.f;  /* ~6ms   @48k */
 
     /* envelope follower */
     float env_ = 0.f;

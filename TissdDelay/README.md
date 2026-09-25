@@ -20,18 +20,54 @@ running in the background, so tails are always there when you open a knob.
 | control | function |
 |---|---|
 | MIX knob (+CV) | delay dry/wet |
-| TIME knob (+CV) | delay time 10 ms–5 s (pow 2.5 curve); clock divider when clocked |
-| FBK knob (+CV) | feedback, up to 133 % (self-oscillation, saturator-bounded) |
+| TIME knob (+CV) | delay time 10 ms–5 s (pow 2.5 curve); clock divider when clocked; stutter slice length while stuttering |
+| FBK knob (+CV) | feedback, up to 120 % (self-oscillation, saturator-bounded) |
 | VERB knob (+CV) | reverb dry/wet |
 | SIZE knob (+CV) | reverb size — at max the tank stretches ×1.6 with near-infinite decay |
 | LPF knob (+CV) | tape loop tone, 400 Hz–18 kHz log (longer delays auto-darken) |
 | clk_in | 4 PPQN clock in — TIME becomes a musical divider (1/32 … 4 bars) |
-| freeze_gate | momentary freeze while high |
+| freeze_gate | **stutter** while high — loops the last [delay time] of tape |
 | clk_out | pulse at delay period, 10 % duty |
-| button a | freeze latch toggle |
-| button b | reverse toggle |
+| button a (hold) | **feedback swell** — dub-style momentary: loop to ~100 %, input keeps writing |
+| button b (tap) | reverb mode: plate ⇄ shimmer |
+| button b (hold 500 ms) | reverse toggle |
 | LED time | blinks at delay period (inverted duty = 90 % while reverse is on) |
-| LED freeze | on while frozen |
+| LED freeze | fast blink while stuttering; otherwise on = shimmer engaged |
+
+## Performance gestures
+
+**Swell (button a, hold).** A dub freeze that *isn't* freeze: the loop gain
+jumps to ~100 % with the AGC drive faded out (same trick as freeze — stable
+by construction), but the input **keeps writing**. Phrases layer on top of
+each other into a growing, saturating loop; the tape saturator is the only
+ceiling, so it can't run away. Attack ~12 ms (grabs the loop), release
+~140 ms (hands it back to the FBK knob gently). Layer phrase after phrase,
+then let go and hear the knob's feedback eat the stack.
+
+**Stutter (freeze-gate jack, while high).** The tape halts and the last
+*[current delay time]* of material loops — the play head gets "caught" in
+its own history. Slice length = delay time, so:
+
+- **Internal clock:** TIME sets slice length *and* repeat rate — 10 ms is a
+  pitched buzz, 80–200 ms is classic stutter, 1 s+ is a loop. Turn TIME
+  while holding the gate and the slice resizes live.
+- **External clock:** the divided time is a musical phrase length (an 8th,
+  a bar, …) — hold the gate and the phrase repeats like a looper,
+  Hologram Microcosm-style.
+
+De-clicked three ways: the loop plays through two sin²-windowed heads half
+a slice apart (the splice always lands at zero gain under the other head's
+middle — no per-loop click, no level dip), engage crossfades in over ~4 ms,
+and release fades out over ~15 ms while the heads drift out at 1× speed.
+Hysteresis ducking stays live, so stutters duck under fresh playing.
+Release the gate and the delay resumes right where it paused, with the
+stutter's tail feeding back into the echoes.
+
+**Shimmer (button b, tap).** Morphs the reverb from plate to shimmer over
+~50 ms: the tank ends feed an octave-up grain shifter (decorrelated L/R)
+whose output is re-injected into the tank, so the tail re-pitches upward
+on every round trip — the bloom *is* the shimmer. A 6 kHz LP on the
+shifted path keeps it silky. Tap again to return to plate.
 
 ## Tape model (from the gen~ code)
 
@@ -65,20 +101,22 @@ end of the chain (`post_effect.h`). Any class implementing the
 class PostEffect {
     virtual void Init(float sample_rate) = 0;             // once at startup
     virtual void SetParam(float p) = 0;                   // SIZE knob, 0..1, per block
+    virtual void SetAlt(bool alt) {}                      // button B tap (optional)
     virtual void Process(float inL, float inR,
                          float& outL, float& outR) = 0;   // per sample, 100% WET out
 };
 ```
 
-Every slot effect gets two panel controls: **VERB** (dry/wet — handled by
-the firmware outside your class, so knob-at-0 is always bit-exact dry) and
-**SIZE** (your macro param via `SetParam`). To swap: write your class
-(template in `post_effect.h`), then in `TissdDelay.cpp` change the
-`#include` and the `using FxType = ...` line in the marked POST-EFFECT SLOT
-section. If it needs big buffers, keep them as members — the slot storage
-is raw bytes in the 64 MB SDRAM, placement-new'd in `main()` after the
-SDRAM controller starts (a plain SDRAM global with constructors/virtuals
-would hard-fault at boot).
+Every slot effect gets three panel controls: **VERB** (dry/wet — handled by
+the firmware outside your class, so knob-at-0 is always bit-exact dry),
+**SIZE** (your macro param via `SetParam`), and **button B tap** (your mode
+toggle via `SetAlt` — the stock reverb uses it for plate⇄shimmer). To swap:
+write your class (template in `post_effect.h`), then in `TissdDelay.cpp`
+change the `#include` and the `using FxType = ...` line in the marked
+POST-EFFECT SLOT section. If it needs big buffers, keep them as members —
+the slot storage is raw bytes in the 64 MB SDRAM, placement-new'd in
+`main()` after the SDRAM controller starts (a plain SDRAM global with
+constructors/virtuals would hard-fault at boot).
 
 ## Fixes vs the old TapeDelay firmware
 

@@ -12,14 +12,29 @@
  *  PANEL
  *  -----
  *  Knobs:  MIX  = delay dry/wet        TIME = delay time / clock divider
- *          FBK  = feedback (to 133%)   VERB = reverb dry/wet
+ *          FBK  = feedback (to 120%)   VERB = reverb dry/wet
  *          SIZE = reverb size (full = huge)   LPF = tape loop tone
  *  CV ins: one per knob, summed with the knob (bipolar, clamped 0..1)
- *  Gates:  clk_in = 4 PPQN clock sync   freeze_gate = momentary freeze
+ *  Gates:  clk_in = 4 PPQN clock sync   freeze_gate = STUTTER (while high)
  *          clk_out = pulse at delay period (10% duty)
  *  LEDs:   time   = blinks at delay period (inverted duty in reverse)
- *          freeze = on while frozen
- *  Buttons: a = freeze latch toggle     b = reverse toggle
+ *          freeze = fast blink while stuttering, otherwise shows shimmer
+ *  Buttons: a (hold) = feedback SWELL — dub-style: loop jumps to ~100%
+ *             with a unity record path while the input keeps writing, so
+ *             phrases layer into a growing, saturating loop; release
+ *             glides back to the FBK knob
+ *           b (tap)  = reverb mode: plate <-> shimmer
+ *           b (hold) = reverse toggle (kept from the previous panel map)
+ *
+ *  STUTTER (freeze-gate jack): while the gate is high the tape halts and
+ *  the last [delay time] of material loops. TIME knob = slice length AND
+ *  repeat rate (they're the same thing). Internal clock: slice = the time
+ *  value in ms (10 ms buzz .. 5 s loop). External clock: the divided time
+ *  is a musical phrase length — hold the gate and it repeats like a
+ *  looper, Microcosm-style. De-clicked: the loop plays through dual
+ *  sin^2-windowed heads (splice hidden at zero gain), engage/release are
+ *  short crossfades; ducking stays live, so stutters sit under fresh
+ *  playing.
  *
  *  TAPE MODEL (port of gen~ 'Magnetic', simplified to one character)
  *    record:  input + feedback -> envelope-driven tnhLam tape saturation
@@ -65,8 +80,11 @@ TapeEngine* tape = nullptr;
 float g_sr = 48000.f;
 
 // --- state -----------------------------------------------------------------
-bool     freeze_latch = false;
 bool     reverse      = false;
+bool     shimmer      = false;
+bool     b_down       = false; /* button B currently held */
+bool     b_long       = false; /* button B hold already fired (reverse) */
+bool     stutter_armed = false; /* gate seen low at least once since boot */
 bool     is_clocked   = false;
 uint32_t last_clock_tick = 0;
 float    clock_quarter_ms = 500.f;
@@ -121,12 +139,36 @@ void AudioCallback(AudioHandle::InputBuffer  in,
     panel.ProcessControls();
     uint32_t now = System::GetNow();
 
-    // buttons & gates: freeze = latched button OR momentary gate
-    if(panel.button_a.RisingEdge())
-        freeze_latch = !freeze_latch;
-    bool freeze = freeze_latch || panel.FreezeGate();
+    // buttons & gates:
+    //   A held       = feedback swell (momentary dub freeze)
+    //   B tap        = reverb mode: plate <-> shimmer
+    //   B held 500ms = reverse toggle (kept from the previous panel map)
+    //   freeze gate  = stutter, while high
     if(panel.button_b.RisingEdge())
+    {
+        b_down = true;
+        b_long = false;
+    }
+    if(b_down && !b_long && panel.button_b.TimeHeldMs() >= 500.f)
+    {
         reverse = !reverse;
+        b_long  = true;
+    }
+    if(panel.button_b.FallingEdge())
+    {
+        if(!b_long)
+            shimmer = !shimmer;
+        b_down = false;
+    }
+    /* stutter gate arming: the gate must be seen LOW at least once since
+     * boot before stutter can engage. A floating, stuck-high, or inverted
+     * freeze jack can then never halt the tape silently — while the gate
+     * is (wrongly) high the module stays a normal delay+reverb instead of
+     * going mute. A real gate idles low, so this arms within one block. */
+    bool gate_raw = panel.FreezeGate();
+    if(!gate_raw)
+        stutter_armed = true;
+    bool stutter = stutter_armed && gate_raw;
 
     // clock sync (4 PPQN): quarter note = 4x the tick interval
     if(panel.ClkInTrig())
@@ -160,9 +202,11 @@ void AudioCallback(AudioHandle::InputBuffer  in,
     tape->SetDelaySamps(delay_samps);
     tape->SetFeedback(panel.Value(FBK));
     tape->SetCutoff(cutoff);
-    tape->SetFreeze(freeze);
+    tape->SetSwell(panel.button_a.Pressed());
+    tape->SetStutter(stutter);
     tape->SetReverse(reverse);
     fx->SetParam(panel.Value(SIZE));
+    fx->SetAlt(shimmer);
 
     float mix  = panel.Value(MIX);
     float verb = panel.Value(VERB);
@@ -193,7 +237,8 @@ void AudioCallback(AudioHandle::InputBuffer  in,
     if(led_phase >= 1.f)
         led_phase -= 1.f;
     panel.SetLedTime(led_phase < (reverse ? 0.9f : 0.1f)); // inverted in reverse
-    panel.SetLedFreeze(freeze);
+    // state LED: fast blink while stuttering, otherwise shimmer indicator
+    panel.SetLedFreeze(stutter ? ((now >> 6) & 1) : shimmer);
     panel.SetClkOut(led_phase < 0.1f);
 }
 
